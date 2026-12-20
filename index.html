@@ -3090,11 +3090,100 @@ function loadPeerLib() {
   if (window.Peer) return Promise.resolve();
   return new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js'; s.onload = res; s.onerror = () => rej(new Error('lib')); document.head.appendChild(s); });
 }
+// --- bağlantı ayarları: doğrudan bağlantı için STUN/TURN, olmazsa yedek aktarım (MQTT, WebSocket)
+const ICE = { iceServers: [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
+  { urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'], username: 'peerjs', credential: 'peerjsp' },
+  { urls: ['turn:openrelay.metered.ca:80', 'turn:openrelay.metered.ca:443', 'turn:openrelay.metered.ca:443?transport=tcp'], username: 'openrelayproject', credential: 'openrelayproject' },
+] };
+const RELAY_BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
+function loadMqttLib() {
+  if (window.mqtt) return Promise.resolve();
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js'; s.onload = res; s.onerror = () => rej(new Error('mqtt')); document.head.appendChild(s); });
+}
+// broker listesinden ilk bağlanabilene bağlanır
+async function relayClient() {
+  await loadMqttLib();
+  for (const url of RELAY_BROKERS) {
+    const c = await new Promise(res => {
+      const cl = window.mqtt.connect(url, { clientId: 'bd_' + Math.random().toString(36).slice(2, 10), connectTimeout: 6000, reconnectPeriod: 0, clean: true });
+      const t = setTimeout(() => { try { cl.end(true); } catch (e) {} res(null); }, 6500);
+      cl.once('connect', () => { clearTimeout(t); res(cl); });
+      cl.once('error', () => { clearTimeout(t); try { cl.end(true); } catch (e) {} res(null); });
+    });
+    if (c) return c;
+  }
+  throw new Error('relay');
+}
+// PeerJS bağlantısıyla aynı arayüze sahip yedek bağlantı
+class RelayConn {
+  constructor(client, inTopic, outTopic) {
+    this.client = client; this.inT = inTopic; this.outT = outTopic; this.open = false; this.h = {}; this.lastRx = performance.now(); this.relay = true;
+    this.watch = setInterval(() => { if (this.open && performance.now() - this.lastRx > 12000) this.close(); }, 1000);
+  }
+  on(ev, fn) { (this.h[ev] = this.h[ev] || []).push(fn); return this; }
+  emit(ev, a) { for (const f of this.h[ev] || []) f(a); }
+  send(o) { if (!this.client) return; try { this.client.publish(this.outT, JSON.stringify(o), { qos: 0 }); } catch (e) {} }
+  rx(o) { this.lastRx = performance.now(); if (o && o.t === 'ping') return; this.emit('data', o); }
+  setOpen() { if (this.open) return; this.open = true; this.lastRx = performance.now(); this.ping = setInterval(() => this.send({ t: 'ping' }), 2000); this.emit('open'); }
+  close() {
+    if (this.closed) return; this.closed = true; const was = this.open; this.open = false;
+    clearInterval(this.watch); clearInterval(this.ping);
+    try { this.send({ t: 'bye' }); } catch (e) {}
+    setTimeout(() => { try { this.client.end(true); } catch (e) {} }, 200);
+    if (was) this.emit('close');
+  }
+}
+const relayBase = code => `bukuculer-diyari/v1/${code}/`;
+// oda sahibi: yedek kanalı dinler
+async function relayHostListen(code) {
+  let cl; try { cl = await relayClient(); } catch (e) { return false; }
+  if (!NET.host || NET.code !== code) { cl.end(true); return false; }
+  NET.relayCl = cl; const base = relayBase(code);
+  let rc = null;
+  cl.subscribe(base + 'h');
+  cl.on('message', (topic, buf) => {
+    let o; try { o = JSON.parse(buf.toString()); } catch (e) { return; }
+    if (o.t === 'rj') {
+      if (NET.conn && NET.conn.open && NET.conn !== rc) return; // zaten doğrudan bağlı
+      if (!rc || rc.closed) { rc = new RelayConn(cl, base + 'h', base + 'g'); rc.client = cl; netBind(rc); }
+      rc.send({ t: 'ra' }); rc.setOpen(); return;
+    }
+    if (o.t === 'bye') { if (rc) rc.close(); return; }
+    if (rc) rc.rx(o);
+  });
+  return true;
+}
+// misafir: doğrudan bağlantı olmazsa yedek kanala geçer
+async function relayJoin(code) {
+  if ((NET.conn && NET.conn.open) || NET.relayJoining) return; NET.relayJoining = true;
+  pvpStatus('Doğrudan bağlantı kurulamadı, yedek sunucu üzerinden bağlanılıyor…');
+  let cl; try { cl = await relayClient(); } catch (e) { pvpStatus('Bağlantı kurulamadı. İkiniz de internete bağlı mısınız? Oda sahibi ekranında kod görünüyor mu? Tekrar dene.', true); return; }
+  if (NET.conn && NET.conn.open) { cl.end(true); return; }
+  NET.relayCl = cl; const base = relayBase(code);
+  const rc = new RelayConn(cl, base + 'g', base + 'h');
+  cl.subscribe(base + 'g');
+  cl.on('message', (topic, buf) => {
+    let o; try { o = JSON.parse(buf.toString()); } catch (e) { return; }
+    if (o.t === 'ra') { if (!rc.open) { if (NET.conn && NET.conn.open && NET.conn !== rc) return; netBind(rc); rc.setOpen(); } return; }
+    if (o.t === 'bye') { rc.close(); return; }
+    rc.rx(o);
+  });
+  let tries = 0;
+  const knock = setInterval(() => {
+    if (rc.open || rc.closed || (NET.conn && NET.conn.open && NET.conn !== rc)) { clearInterval(knock); return; }
+    if (++tries > 15) { clearInterval(knock); pvpStatus('Oda bulunamadı. Kodu ve oda sahibinin ekranının açık olduğunu kontrol et.', true); try { cl.end(true); } catch (e) {} return; }
+    rc.send({ t: 'rj' });
+  }, 1000);
+  rc.send({ t: 'rj' });
+}
+
 function pvpStatus(t, bad) { $('pvpStatus').innerHTML = t; $('pvpStatus').style.color = bad ? '#ff8a7a' : '#ffe2a8'; }
 function genCode() { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s = ''; for (let i = 0; i < 5; i++) s += A[Math.floor(Math.random() * A.length)]; return s; }
 function netClose() {
   try { if (NET.conn) NET.conn.close(); } catch (e) {}
   try { if (NET.peer) NET.peer.destroy(); } catch (e) {}
+  clearTimeout(NET.joinT); NET.relayJoining = false; try { if (NET.relayCl) NET.relayCl.end(true); } catch (e) {} NET.relayCl = null;
   NET.conn = null; NET.peer = null; NET.tgt = null; NET.hello = null;
   if (NET.remote) { NET.remote.alive = false; NET.remote.deadT = 0; NET.remote.md.root.visible = false; }
 }
@@ -3102,33 +3191,40 @@ function netSend(o) { if (NET.conn && NET.conn.open) { try { NET.conn.send(o); }
 const v3a = v => [+v.x.toFixed(3), +v.y.toFixed(3), +v.z.toFixed(3)];
 const a3v = a => V3(a[0], a[1], a[2]);
 async function netHost(code) {
-  netClose(); pvpStatus('Bağlantı kuruluyor…');
+  netClose(); pvpStatus('Oda kuruluyor…');
   try { await loadPeerLib(); } catch (e) { pvpStatus('Online bileşeni yüklenemedi. İnternet bağlantını kontrol et.', true); return; }
   NET.host = true; NET.code = code || genCode();
-  const peer = new Peer(NET_PREFIX + NET.code); NET.peer = peer;
-  peer.on('open', () => pvpStatus(`Oda kodun: <b style="font-size:30px;letter-spacing:.25em;color:#fff">${NET.code}</b><br>Bu kodu arkadaşına gönder. O katılınca düello başlar.`));
+  const showCode = () => pvpStatus(`Oda kodun: <b style="font-size:30px;letter-spacing:.25em;color:#fff">${NET.code}</b><br>Bu kodu arkadaşına gönder. O katılınca düello başlar. Bu ekranı kapatma.`);
+  const peer = new Peer(NET_PREFIX + NET.code, { config: ICE }); NET.peer = peer;
+  peer.on('open', showCode);
   peer.on('connection', c => { if (NET.conn && NET.conn.open) { c.close(); return; } netBind(c); });
-  peer.on('error', e => { if (e.type === 'unavailable-id') netHost(); else pvpStatus('Bağlantı hatası: ' + e.type, true); });
+  peer.on('error', e => { if (e.type === 'unavailable-id') netHost(); else if (!(NET.conn && NET.conn.open)) console.warn('peer', e.type); });
+  relayHostListen(NET.code).then(okr => { if (okr && NET.host && !(NET.conn && NET.conn.open)) showCode(); });
 }
 async function netJoin(code) {
   code = (code || '').trim().toUpperCase(); if (code.length < 4) { pvpStatus('Önce arkadaşının verdiği oda kodunu yaz.', true); return; }
   netClose(); pvpStatus('Odaya bağlanılıyor…');
-  try { await loadPeerLib(); } catch (e) { pvpStatus('Online bileşeni yüklenemedi. İnternet bağlantını kontrol et.', true); return; }
   NET.host = false; NET.code = code;
-  const peer = new Peer(); NET.peer = peer;
-  peer.on('open', () => netBind(peer.connect(NET_PREFIX + code, { reliable: true })));
-  peer.on('error', e => pvpStatus(e.type === 'peer-unavailable' ? 'Bu kodla açık bir oda bulunamadı. Kodu kontrol et.' : 'Bağlantı hatası: ' + e.type, true));
+  if (location.hash.includes('relay')) { relayJoin(code); return; }
+  let libOk = true; try { await loadPeerLib(); } catch (e) { libOk = false; }
+  if (!libOk) { relayJoin(code); return; }
+  const peer = new Peer({ config: ICE }); NET.peer = peer;
+  const fallback = () => { clearTimeout(NET.joinT); if (!(NET.conn && NET.conn.open) && NET.code === code && !NET.host) relayJoin(code); };
+  NET.joinT = setTimeout(fallback, 9000);
+  peer.on('open', () => { pvpStatus('Oda bulundu, bağlantı kuruluyor…'); netBind(peer.connect(NET_PREFIX + code, { reliable: true })); });
+  peer.on('error', e => { if (!(NET.conn && NET.conn.open)) fallback(); });
 }
 function netBind(c) {
   NET.conn = c;
-  c.on('open', () => { pvpStatus('Bağlandı! Düello başlıyor…'); netSend({ t: 'hi', look: save.look, name: save.look.name || 'BÜKÜCÜ', lv: save.level, e: player.element }); });
-  c.on('data', netRecv);
+  c.on('open', () => { if (NET.conn !== c) return; clearTimeout(NET.joinT); pvpStatus('Bağlandı! Düello başlıyor…'); netSend({ t: 'hi', look: save.look, name: save.look.name || 'BÜKÜCÜ', lv: save.level, e: player.element }); });
+  c.on('data', m => { if (NET.conn === c) netRecv(m); });
   c.on('close', () => { if (NET.conn === c) netLost(); });
   c.on('error', () => { if (NET.conn === c) netLost(); });
 }
 function netLost() {
   NET.conn = null;
   if (playing && gameMode === 'pvp') { banner('RAKİP AYRILDI', 'Bağlantı koptu · ana menüye dönülüyor'); setTimeout(() => { if (playing && gameMode === 'pvp') $('toMenu').onclick({ stopPropagation() {} }); }, 3500); }
+  else if (!NET.host && NET.code) relayJoin(NET.code);
   else pvpStatus('Bağlantı koptu.', true);
 }
 function ensureRemote() {
