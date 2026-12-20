@@ -361,12 +361,12 @@ function hitStop(t) { hitStopT = Math.max(hitStopT, gameMode === 'pvp' ? Math.mi
 function slowMo(t, k) { if (gameMode === 'pvp') return; slowmoT = Math.max(slowmoT, t); slowmoK = k; }
 function aberr(a) { aberrT = Math.max(aberrT, a); }
 function flashScreen(r, g, b) { cine.uniforms.uFlash.value.set(r, g, b); }
-addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight); cine.uniforms.uRes.value.set(innerWidth, innerHeight); });
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight); if (typeof PERF !== 'undefined' && PERF.scale) setRenderScale(PERF.scale); cine.uniforms.uRes.value.set(innerWidth, innerHeight); });
 
 const SUN = V3(0.55, 0.38, 0.35).normalize();
 const hemi = new THREE.HemisphereLight('#b4cfff', '#7a5c48', 1.45); scene.add(hemi);
 const sun = new THREE.DirectionalLight('#ffd3a8', 2.8);
-sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048);
+sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = true;
 Object.assign(sun.shadow.camera, { left: -45, right: 45, top: 45, bottom: -45, near: 1, far: 200 });
 sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03;
 scene.add(sun); scene.add(sun.target);
@@ -2569,11 +2569,30 @@ function applyStats() {
   player.ultMul = 1 + 0.25 * rk('ult');
   player.maxJumps = rk('air_m') ? 3 : 2;
 }
+// otomatik performans: kare hızı düşerse çözünürlüğü kademeli azaltır, toparlanınca geri artırır
+const PERF = { cap: 1.35, scale: 0, acc: 0, n: 0, good: 0, frame: 0 };
+function setRenderScale(r) {
+  PERF.scale = r; renderer.setPixelRatio(r); renderer.setSize(innerWidth, innerHeight);
+  composer.setPixelRatio(r); composer.setSize(innerWidth, innerHeight);
+  bloom.resolution.set(innerWidth * Math.min(r, 1) * 0.5, innerHeight * Math.min(r, 1) * 0.5);
+}
+function perfTick(rdt) {
+  PERF.frame++;
+  // gölgeler her karede değil, iki karede bir güncellenir
+  renderer.shadowMap.needsUpdate = PERF.frame % 2 === 0 || (playing && !paused && PERF.scale >= 1.2);
+  PERF.acc += rdt; PERF.n++;
+  if (PERF.acc < 1.5) return;
+  const fps = PERF.n / PERF.acc; PERF.acc = 0; PERF.n = 0;
+  if (document.hidden) return;
+  if (fps < 48 && PERF.scale > 0.6) { setRenderScale(Math.max(0.6, +(PERF.scale - 0.15).toFixed(2))); PERF.good = 0; }
+  else if (fps > 58) { if (++PERF.good >= 4 && PERF.scale < PERF.cap) { setRenderScale(Math.min(PERF.cap, +(PERF.scale + 0.1).toFixed(2))); PERF.good = 0; } }
+  else PERF.good = 0;
+}
 function applySettings() {
   const S = save.settings;
   const q = S.quality || 'high';
-  renderer.setPixelRatio(q === 'low' ? 1 : q === 'med' ? Math.min(devicePixelRatio, 1.25) : Math.min(devicePixelRatio, 1.5));
-  renderer.setSize(innerWidth, innerHeight); composer.setSize(innerWidth, innerHeight);
+  PERF.cap = q === 'low' ? 0.85 : q === 'med' ? Math.min(devicePixelRatio, 1.15) : Math.min(devicePixelRatio, 1.35);
+  PERF.scale = Math.min(PERF.scale || PERF.cap, PERF.cap); setRenderScale(PERF.scale);
   bloom.enabled = q !== 'low';
   renderer.shadowMap.enabled = q !== 'low';
   if (window.__grassMesh) {
@@ -3318,7 +3337,7 @@ function tick() {
   let dt = rdt;
   if (hitStopT > 0) { hitStopT -= rdt; dt = rdt * 0.03; }
   else if (slowmoT > 0) { slowmoT -= rdt; dt = rdt * lerp(1, slowmoK, Math.min(1, slowmoT * 3)); }
-  postFx(rdt);
+  postFx(rdt); perfTick(rdt);
   step(dt);
   if (playing && paused && gameMode === 'pvp') netUpdate(rdt);
   composer.render();
@@ -3409,6 +3428,7 @@ if (pm) { gameMode = 'pvp'; $('menu').classList.add('hidden'); $('pvp').classLis
   let dieT = 0; if (pm[1] === 'host' && location.hash.includes('die')) setInterval(() => { if (playing && NET.remote && player.alive && player.stunT <= 0 && ++dieT % 3 === 0) player.damage(5000, NET.remote, { el: 'fire' }); }, 4000);
   window.__pvpLog = () => document.title = `k${kills} d${deaths} hp${Math.round(player.hp)} rhp${NET.remote ? Math.round(NET.remote.hp) : -1} conn${NET.conn ? 1 : 0}`; setInterval(() => window.__pvpLog(), 500); }
 if (location.hash.includes('tree')) { save.pts = 4; save.ranks = { fire_pow: 2, water_pow: 1, water_m: 1, hp: 1 }; updateHUDStatic(); openTree(); }
+try { renderer.compile(scene, camera); } catch (e) {}
 tick();
 </script>
 </body>
