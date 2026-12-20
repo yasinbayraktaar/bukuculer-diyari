@@ -3120,89 +3120,96 @@ function loadMqttLib() {
   if (window.mqtt) return Promise.resolve();
   return new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js'; s.onload = res; s.onerror = () => rej(new Error('mqtt')); document.head.appendChild(s); });
 }
-// broker listesinden ilk bağlanabilene bağlanır
-async function relayClient() {
+// tüm yedek sunuculara aynı anda bağlanır; oda sahibi hepsini dinler, misafir ilk cevap veren sunucuyu kullanır
+async function relayClients() {
   await loadMqttLib();
-  for (const url of RELAY_BROKERS) {
-    const c = await new Promise(res => {
-      const cl = window.mqtt.connect(url, { clientId: 'bd_' + Math.random().toString(36).slice(2, 10), connectTimeout: 6000, reconnectPeriod: 0, clean: true });
-      const t = setTimeout(() => { try { cl.end(true); } catch (e) {} res(null); }, 6500);
-      cl.once('connect', () => { clearTimeout(t); res(cl); });
-      cl.once('error', () => { clearTimeout(t); try { cl.end(true); } catch (e) {} res(null); });
-    });
-    if (c) return c;
-  }
-  throw new Error('relay');
+  const list = await Promise.all(RELAY_BROKERS.map(url => new Promise(res => {
+    let cl; try { cl = window.mqtt.connect(url, { clientId: 'bd_' + Math.random().toString(36).slice(2, 10), connectTimeout: 8000, reconnectPeriod: 0, clean: true }); } catch (e) { res(null); return; }
+    const t = setTimeout(() => { try { cl.end(true); } catch (e) {} res(null); }, 9000);
+    cl.once('connect', () => { clearTimeout(t); res(cl); });
+    cl.once('error', () => { clearTimeout(t); try { cl.end(true); } catch (e) {} res(null); });
+  })));
+  const ok = list.filter(Boolean); if (!ok.length) throw new Error('relay'); return ok;
 }
-// PeerJS bağlantısıyla aynı arayüze sahip yedek bağlantı
 class RelayConn {
-  constructor(client, inTopic, outTopic) {
-    this.client = client; this.inT = inTopic; this.outT = outTopic; this.open = false; this.h = {}; this.lastRx = performance.now(); this.relay = true;
+  constructor(client, outTopic) {
+    this.client = client; this.outT = outTopic; this.open = false; this.h = {}; this.lastRx = performance.now(); this.relay = true;
     this.watch = setInterval(() => { if (this.open && performance.now() - this.lastRx > 12000) this.close(); }, 1000);
   }
   on(ev, fn) { (this.h[ev] = this.h[ev] || []).push(fn); return this; }
   emit(ev, a) { for (const f of this.h[ev] || []) f(a); }
-  send(o) { if (!this.client) return; try { this.client.publish(this.outT, JSON.stringify(o), { qos: 0 }); } catch (e) {} }
+  send(o) { if (!this.client || this.closed) return; try { this.client.publish(this.outT, JSON.stringify(o), { qos: 0 }); } catch (e) {} }
   rx(o) { this.lastRx = performance.now(); if (o && o.t === 'ping') return; this.emit('data', o); }
   setOpen() { if (this.open) return; this.open = true; this.lastRx = performance.now(); this.ping = setInterval(() => this.send({ t: 'ping' }), 2000); this.emit('open'); }
   close() {
-    if (this.closed) return; this.closed = true; const was = this.open; this.open = false;
+    if (this.closed) return; const was = this.open; this.send({ t: 'bye' }); this.closed = true; this.open = false;
     clearInterval(this.watch); clearInterval(this.ping);
-    try { this.send({ t: 'bye' }); } catch (e) {}
-    setTimeout(() => { try { this.client.end(true); } catch (e) {} }, 200);
     if (was) this.emit('close');
   }
 }
-const relayBase = code => `bukuculer-diyari/v1/${code}/`;
-// oda sahibi: yedek kanalı dinler
-async function relayHostListen(code) {
-  let cl; try { cl = await relayClient(); } catch (e) { return false; }
-  if (!NET.host || NET.code !== code) { cl.end(true); return false; }
-  NET.relayCl = cl; const base = relayBase(code);
-  let rc = null;
-  cl.subscribe(base + 'h');
-  cl.on('message', (topic, buf) => {
-    let o; try { o = JSON.parse(buf.toString()); } catch (e) { return; }
-    if (o.t === 'rj') {
-      if (NET.conn && NET.conn.open && NET.conn !== rc) return; // zaten doğrudan bağlı
-      if (!rc || rc.closed) { rc = new RelayConn(cl, base + 'h', base + 'g'); rc.client = cl; netBind(rc); }
-      rc.send({ t: 'ra' }); rc.setOpen(); return;
-    }
-    if (o.t === 'bye') { if (rc) rc.close(); return; }
-    if (rc) rc.rx(o);
-  });
+const relayBase = code => `bukuculer-diyari/v2/${code}/`;
+function relayEndAll() { for (const c of NET.relayCls || []) { try { c.end(true); } catch (e) {} } NET.relayCls = []; }
+// oda sahibi: her misafir için ayrı bir yedek bağlantı açar; accept(rc) false dönerse reddeder
+async function relayListen(code, accept) {
+  let cls; try { cls = await relayClients(); } catch (e) { return false; }
+  if (!NET.host || NET.code !== code) { for (const c of cls) c.end(true); return false; }
+  NET.relayCls = cls; const base = relayBase(code); const rcs = new Map();
+  for (const cl of cls) {
+    cl.subscribe(base + 'h/#');
+    cl.on('message', (topic, buf) => {
+      const rid = topic.slice((base + 'h/').length); let o; try { o = JSON.parse(buf.toString()); } catch (e) { return; }
+      let rc = rcs.get(rid);
+      if (o.t === 'rj') {
+        if (rc && rc.client !== cl) return; // misafir başka sunucudan zaten bağlandı
+        if (!rc || rc.closed) { rc = new RelayConn(cl, base + 'g/' + rid); if (accept(rc) === false) return; rcs.set(rid, rc); }
+        rc.send({ t: 'ra' }); rc.setOpen(); return;
+      }
+      if (!rc || rc.client !== cl) return;
+      if (o.t === 'bye') { rc.close(); rcs.delete(rid); return; }
+      rc.rx(o);
+    });
+  }
   return true;
 }
-// misafir: doğrudan bağlantı olmazsa yedek kanala geçer
-async function relayJoin(code) {
-  if ((NET.conn && NET.conn.open) || NET.relayJoining) return; NET.relayJoining = true;
+// misafir: tüm sunucularda kapıyı çalar, ilk cevap veren kazanır
+async function relayConnect(code, isOpen, bind) {
+  if (isOpen() || NET.relayJoining) return; NET.relayJoining = true;
   pvpStatus('Doğrudan bağlantı kurulamadı, yedek sunucu üzerinden bağlanılıyor…');
-  let cl; try { cl = await relayClient(); } catch (e) { pvpStatus('Bağlantı kurulamadı. İkiniz de internete bağlı mısınız? Oda sahibi ekranında kod görünüyor mu? Tekrar dene.', true); return; }
-  if (NET.conn && NET.conn.open) { cl.end(true); return; }
-  NET.relayCl = cl; const base = relayBase(code);
-  const rc = new RelayConn(cl, base + 'g', base + 'h');
-  cl.subscribe(base + 'g');
-  cl.on('message', (topic, buf) => {
-    let o; try { o = JSON.parse(buf.toString()); } catch (e) { return; }
-    if (o.t === 'ra') { if (!rc.open) { if (NET.conn && NET.conn.open && NET.conn !== rc) return; netBind(rc); rc.setOpen(); } return; }
-    if (o.t === 'bye') { rc.close(); return; }
-    rc.rx(o);
-  });
+  let cls; try { cls = await relayClients(); } catch (e) { NET.relayJoining = false; pvpStatus('Bağlantı kurulamadı. İnternet bağlantınızı kontrol edip tekrar deneyin.', true); return; }
+  if (isOpen()) { for (const c of cls) c.end(true); NET.relayJoining = false; return; }
+  NET.relayCls = cls; const base = relayBase(code); const rid = Math.random().toString(36).slice(2, 10);
+  let win = null; const rcs = [];
+  for (const cl of cls) {
+    const rc = new RelayConn(cl, base + 'h/' + rid); rcs.push(rc);
+    cl.subscribe(base + 'g/' + rid);
+    cl.on('message', (topic, buf) => {
+      let o; try { o = JSON.parse(buf.toString()); } catch (e) { return; }
+      if (o.t === 'ra') {
+        if (win || isOpen()) return; win = rc; bind(rc); rc.setOpen();
+        for (const r2 of rcs) if (r2 !== rc) { r2.closed = true; clearInterval(r2.watch); try { r2.client.end(true); } catch (e) {} }
+        return;
+      }
+      if (rc !== win) return;
+      if (o.t === 'bye') { rc.close(); return; }
+      rc.rx(o);
+    });
+  }
   let tries = 0;
-  const knock = setInterval(() => {
-    if (rc.open || rc.closed || (NET.conn && NET.conn.open && NET.conn !== rc)) { clearInterval(knock); return; }
-    if (++tries > 15) { clearInterval(knock); pvpStatus('Oda bulunamadı. Kodu ve oda sahibinin ekranının açık olduğunu kontrol et.', true); try { cl.end(true); } catch (e) {} return; }
-    rc.send({ t: 'rj' });
-  }, 1000);
-  rc.send({ t: 'rj' });
+  const knock = () => {
+    if (win || isOpen()) { clearInterval(kt); return; }
+    if (++tries > 20) { clearInterval(kt); NET.relayJoining = false; pvpStatus('Oda bulunamadı. Kodu ve oda sahibinin ekranının açık olduğunu kontrol et.', true); relayEndAll(); return; }
+    for (const rc of rcs) rc.send({ t: 'rj' });
+  };
+  const kt = setInterval(knock, 1000); knock();
 }
 
+function relayJoin(code) { return relayConnect(code, () => !!(NET.conn && NET.conn.open), rc => netBind(rc)); }
 function pvpStatus(t, bad) { $('pvpStatus').innerHTML = t; $('pvpStatus').style.color = bad ? '#ff8a7a' : '#ffe2a8'; }
 function genCode() { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let s = ''; for (let i = 0; i < 5; i++) s += A[Math.floor(Math.random() * A.length)]; return s; }
 function netClose() {
   try { if (NET.conn) NET.conn.close(); } catch (e) {}
   try { if (NET.peer) NET.peer.destroy(); } catch (e) {}
-  clearTimeout(NET.joinT); NET.relayJoining = false; try { if (NET.relayCl) NET.relayCl.end(true); } catch (e) {} NET.relayCl = null;
+  clearTimeout(NET.joinT); NET.relayJoining = false; relayEndAll();
   NET.conn = null; NET.peer = null; NET.tgt = null; NET.hello = null;
   if (NET.remote) { NET.remote.alive = false; NET.remote.deadT = 0; NET.remote.md.root.visible = false; }
 }
@@ -3218,7 +3225,7 @@ async function netHost(code) {
   peer.on('open', showCode);
   peer.on('connection', c => { if (NET.conn && NET.conn.open) { c.close(); return; } netBind(c); });
   peer.on('error', e => { if (e.type === 'unavailable-id') netHost(); else if (!(NET.conn && NET.conn.open)) console.warn('peer', e.type); });
-  relayHostListen(NET.code).then(okr => { if (okr && NET.host && !(NET.conn && NET.conn.open)) showCode(); });
+  relayListen(NET.code, rc => { if (NET.conn && NET.conn.open && NET.conn !== rc) return false; netBind(rc); }).then(okr => { if (okr && NET.host && !(NET.conn && NET.conn.open)) showCode(); });
 }
 async function netJoin(code) {
   code = (code || '').trim().toUpperCase(); if (code.length < 4) { pvpStatus('Önce arkadaşının verdiği oda kodunu yaz.', true); return; }
