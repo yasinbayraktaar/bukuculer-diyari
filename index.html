@@ -153,6 +153,7 @@
   .modes{display:grid;grid-template-columns:repeat(2,1fr);gap:9px;margin:0 0 14px;text-align:left}
   .mcard{border:1px solid rgba(255,255,255,.16);border-radius:13px;padding:9px 11px;background:rgba(255,255,255,.04);cursor:pointer;transition:all .15s}
   .mcard:hover{background:rgba(255,206,120,.12)}
+  .mlink{grid-column:1/-1;display:block;color:inherit;text-decoration:none}.mlink b{display:block}
   .mcard.sel{border-color:#ffc06a;background:linear-gradient(180deg,rgba(255,170,80,.28),rgba(200,80,40,.18));box-shadow:0 0 18px -5px #ffc06a}
   .mcard b{display:block;font-size:14px;letter-spacing:.04em;color:#ffe6b8}
   .mcard small{display:block;font-size:11.5px;opacity:.76;margin-top:3px;line-height:1.3}
@@ -208,6 +209,7 @@
       <div class="mcard" data-m="arena"><b>Tapınak Arenası</b><small>Merkez tapınakta giderek zorlaşan çoklu bükücü dalgaları.</small></div>
       <div class="mcard" data-m="training"><b>Antrenman</b><small>Sınırsız enerji ve zirve teknikleriyle serbest kombo & savuşturma.</small></div>
       <div class="mcard pvpc" data-m="pvp"><b>⚔ Online Düello</b><small>Arkadaşınla oda koduyla bire bir. İlk 5 zafer kazanır.</small></div>
+      <a class="mcard pvpc mlink" href="cok-oyunculu/"><b>👥 Online Arena · 6 kişi →</b><small>Herkes herkese ya da takım maçı (2v2 / 3v3). Buzul, volkan, kanyon ve gökyüzü arenaları.</small></a>
     </div>
     <div class="row" id="diffs"><button data-d="easy">Çırak</button><button data-d="normal" class="sel">Usta</button><button data-d="hard">Efsane</button></div>
     <button class="big" id="play">OYNA</button>
@@ -3124,8 +3126,8 @@ function loadMqttLib() {
 async function relayClients() {
   await loadMqttLib();
   const list = await Promise.all(RELAY_BROKERS.map(url => new Promise(res => {
-    let cl; try { cl = window.mqtt.connect(url, { clientId: 'bd_' + Math.random().toString(36).slice(2, 10), connectTimeout: 8000, reconnectPeriod: 0, clean: true }); } catch (e) { res(null); return; }
-    const t = setTimeout(() => { try { cl.end(true); } catch (e) {} res(null); }, 9000);
+    let cl; try { cl = window.mqtt.connect(url, { clientId: 'bd_' + Math.random().toString(36).slice(2, 10), connectTimeout: 12000, reconnectPeriod: 0, clean: true }); } catch (e) { res(null); return; }
+    const t = setTimeout(() => { try { cl.end(true); } catch (e) {} res(null); }, 13000);
     cl.once('connect', () => { clearTimeout(t); res(cl); });
     cl.once('error', () => { clearTimeout(t); try { cl.end(true); } catch (e) {} res(null); });
   })));
@@ -3151,7 +3153,8 @@ const relayBase = code => `bukuculer-diyari/v2/${code}/`;
 function relayEndAll() { for (const c of NET.relayCls || []) { try { c.end(true); } catch (e) {} } NET.relayCls = []; }
 // oda sahibi: her misafir için ayrı bir yedek bağlantı açar; accept(rc) false dönerse reddeder
 async function relayListen(code, accept) {
-  let cls; try { cls = await relayClients(); } catch (e) { return false; }
+  let cls; try { cls = await relayClients(); } catch (e) { if (NET.host && NET.code === code) setTimeout(() => { if (NET.host && NET.code === code && !(NET.relayCls && NET.relayCls.length)) relayListen(code, accept); }, 4000); return false; }
+  window.__relayOk = cls.length;
   if (!NET.host || NET.code !== code) { for (const c of cls) c.end(true); return false; }
   NET.relayCls = cls; const base = relayBase(code); const rcs = new Map();
   for (const cl of cls) {
